@@ -162,10 +162,9 @@ function add_ligand_SMILES(df:: AbstractDataFrame)
                 seq = uniprot_id_to_sequence(uniprot)
                 cache[name] = seq === nothing ? nothing : sequence_to_smiles(seq)
             end
-
+        end
         ### fill the row from the cache
         df.ligand_SMILES[i] = cache[name]
-        end
     end
     return df
 end
