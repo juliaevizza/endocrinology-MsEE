@@ -3,7 +3,7 @@
 
 Visualization reports for the EndoNet ligand-receptor table.
 
-Every function takes the ORIGINAL EndoNet DataFrame (the one that still has the
+Every function takes the ORIGINAL EndoNet DataFrame columns (the one that still has the
 `hor_cell_name` / `rec_cell_name` columns). Interactions are de-duplicated
 internally on (hor_id, rec_id), so you do not have to pre-clean it.
 
@@ -14,11 +14,8 @@ Usage (notebook or script):
 
     panorama = plot_panorama(ENData, tissue_categories)
     savefig(panorama, "endonet_panorama.png")
-
-    # or any single panel
-    plot_top_receptors(ENData; n = 30)
 """
-module EndoNetViz
+module PlotEndoNet
 
 using DataFrames
 using Plots
@@ -29,8 +26,6 @@ export unique_interactions,
        plot_receptors_per_tissue, plot_panorama
 
 const MISSING_TOKEN = "empty0"
-
-# ------------------------------------------------------------------ helpers --
 
 "One row per ligand-receptor interaction (no cell-type context)."
 function unique_interactions(df::AbstractDataFrame)
@@ -330,237 +325,4 @@ return tissue_categories
 end
 
 
-
-
-
-"""
-    EndoNetSmiles
-
-Fill a SMILES string for EVERY ligand in an EndoNet ligand DataFrame.
-
-Two routes, chosen per ligand:
-
-  * hor_uniprot == "empty0"  -> small molecule: look the NAME up in PubChem.
-  * hor_uniprot is an accession -> peptide/protein: download the sequence from
-    UniProt and convert it to a linear SMILES (no RDKit needed).
-
-Usage
-
-    include("endonet_smiles.jl")
-    using .EndoNetSmiles
-
-    ligands = unique(select(cleaned, :hor_id, :hor_name, :hor_uniprot), :hor_id)
-    ligands = fill_smiles(ligands)
-
-    # hand corrections (see the docstring of fill_smiles)
-    ligands = fill_smiles(ligands;
-                          smiles_overrides   = Dict("NO" => "[N]=O"),
-                          uniprot_overrides  = Dict("TSH" => "P01222"))
-
-Result columns added: pubchem_cid, sequence, smiles, smiles_source, smiles_status
-(`ok`, `review`, `not_found`, `no_sequence`, `bad_residue`, `manual`). Always look at
-the rows that are not `ok`.
-"""
-
-using CSV, HTTP
-
-export fill_smiles, sequence_to_smiles, pubchem_lookup, uniprot_sequence
-
-const MISSING_TOKEN = "empty0"
-
-# ------------------------------------------------------------ HTTP w/ retry --
-
-function http_get(url; tries = 3, pause = 1.0)
-    for t in 1:tries
-        try
-            r = HTTP.get(url; status_exception = false, readtimeout = 30,
-                         headers = ["Accept-Encoding" => "identity",
-                                    "User-Agent" => "endonet-smiles/0.1"])
-            r.status in (429, 503) && (sleep(pause * t); continue)
-            return r
-        catch
-            t == tries && return nothing
-            sleep(pause * t)
-        end
-    end
-    return nothing
-end
-
-# ---------------------------------------------------------- peptide -> SMILES --
-
-# One residue = N-term amine ... carbonyl C(=O); residues join as  ...C(=O)N...
-const RESIDUE = Dict(
-    'G' => "NCC(=O)",
-    'A' => "N[C@@H](C)C(=O)",
-    'R' => "N[C@@H](CCCNC(=N)N)C(=O)",
-    'N' => "N[C@@H](CC(=O)N)C(=O)",
-    'D' => "N[C@@H](CC(=O)O)C(=O)",
-    'C' => "N[C@@H](CS)C(=O)",
-    'E' => "N[C@@H](CCC(=O)O)C(=O)",
-    'Q' => "N[C@@H](CCC(=O)N)C(=O)",
-    'H' => "N[C@@H](Cc1c[nH]cn1)C(=O)",
-    'I' => "N[C@@H]([C@@H](C)CC)C(=O)",
-    'L' => "N[C@@H](CC(C)C)C(=O)",
-    'K' => "N[C@@H](CCCCN)C(=O)",
-    'M' => "N[C@@H](CCSC)C(=O)",
-    'F' => "N[C@@H](Cc1ccccc1)C(=O)",
-    'P' => "N1CCC[C@H]1C(=O)",
-    'S' => "N[C@@H](CO)C(=O)",
-    'T' => "N[C@@H]([C@@H](C)O)C(=O)",
-    'W' => "N[C@@H](Cc1c[nH]c2ccccc12)C(=O)",
-    'Y' => "N[C@@H](Cc1ccc(O)cc1)C(=O)",
-    'V' => "N[C@@H](C(C)C)C(=O)",
-    'U' => "N[C@@H](C[SeH])C(=O)",
-)
-
-"""
-    sequence_to_smiles(seq) -> String or nothing
-
-Linear L-peptide SMILES. Returns `nothing` if the sequence has a residue that is not
-one of the 20 standard amino acids (plus selenocysteine), e.g. X, B, Z.
-Not encoded: disulfide bonds, glycosylation, other modifications, C-terminal amidation.
-"""
-function sequence_to_smiles(seq::AbstractString)
-    s = uppercase(filter(!isspace, seq))
-    isempty(s) && return nothing
-    all(c -> haskey(RESIDUE, c), s) || return nothing
-    return join(RESIDUE[c] for c in s) * "O"
-end
-
-# ----------------------------------------------------------------- UniProt --
-
-"Sequence for an accession (full UniProt entry, one chain), or nothing."
-function uniprot_sequence(acc::AbstractString; tries = 3)
-    # HTTP.jl gets an empty body from rest.uniprot.org for some accessions even though
-    # the response is 200, so shell out to curl (ships with macOS and Linux).
-    url = "https://rest.uniprot.org/uniprotkb/$(strip(acc)).fasta"
-    for t in 1:tries
-        body = try
-            read(`curl -sL --max-time 30 $url`, String)
-        catch
-            ""
-        end
-        if startswith(body, ">")
-            seq = join(strip.(filter(l -> !startswith(l, ">"), split(body, '\n'))))
-            isempty(seq) || return seq
-        elseif occursin("Resource not found", body) || occursin("Error messages", body)
-            return nothing                      # real 404, do not retry
-        end
-        sleep(0.5 * t)
-    end
-    return nothing
-end
-
-# ----------------------------------------------------------------- PubChem --
-
-"""
-    pubchem_lookup(name) -> (cid, smiles, n_matches, mol_weight) or nothing
-
-Uses the first match; `n_matches` > 1 means the name was ambiguous.
-"""
-function pubchem_lookup(name::AbstractString)
-    url = "https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/name/" *
-          HTTP.escapeuri(name) * "/property/SMILES,MolecularWeight/CSV"
-    r = http_get(url)
-    (r === nothing || r.status != 200) && return nothing
-    t = CSV.File(IOBuffer(r.body); types = Dict(:CID => Int, :SMILES => String,
-                                                :MolecularWeight => Float64))
-    isempty(t) && return nothing
-    return (t[1].CID, t[1].SMILES, length(t), t[1].MolecularWeight)
-end
-
-# Short all-caps names (TSH, LH, NO, IGF ...) match unrelated compounds in PubChem.
-looks_like_abbreviation(name) =
-    length(name) <= 4 && occursin(r"^[A-Z0-9\-]+$", name)
-
-# ------------------------------------------------------------------ driver --
-
-"""
-    fill_smiles(ligands; smiles_overrides, uniprot_overrides, pubchem_delay = 0.25)
-
-`ligands` needs columns `:hor_name` and `:hor_uniprot`.
-
-* `smiles_overrides`  :: Dict(name => SMILES), used as-is (status `manual`).
-* `uniprot_overrides` :: Dict(name => accession), for ligands that have no UniProt in
-  EndoNet but are proteins (IL-12, activins, ...). They then follow the sequence route.
-
-Returns a copy with new columns. Lookups are cached per name/accession within the call.
-"""
-function fill_smiles(ligands::AbstractDataFrame;
-                     smiles_overrides = Dict{String,String}(),
-                     uniprot_overrides = Dict{String,String}(),
-                     pubchem_delay = 0.25)
-    df = copy(ligands)
-    n = nrow(df)
-    df.pubchem_cid    = Vector{Union{Missing,Int}}(missing, n)
-    df.sequence       = fill("", n)
-    df.smiles         = fill("", n)
-    df.smiles_source  = fill("", n)
-    df.smiles_status  = fill("", n)
-
-    seq_cache = Dict{String,Union{Nothing,String}}()
-    pc_cache  = Dict{String,Any}()
-
-    for i in 1:n
-        name = strip(string(df.hor_name[i]))
-        acc  = strip(string(df.hor_uniprot[i]))
-        acc  = get(uniprot_overrides, name, acc)
-
-        # 1) hand-supplied SMILES
-        if haskey(smiles_overrides, name)
-            df.smiles[i] = smiles_overrides[name]
-            df.smiles_source[i] = "manual"; df.smiles_status[i] = "manual"
-            continue
-        end
-
-        # 2) protein / peptide route
-        if acc != MISSING_TOKEN && !isempty(acc)
-            seq = get!(seq_cache, acc) do
-                uniprot_sequence(acc)
-            end
-            isoform_fallback = false
-            if seq === nothing && occursin('-', acc)       # e.g. P15692-7 -> P15692
-                base = first(split(acc, '-'))
-                seq = get!(seq_cache, base) do
-                    uniprot_sequence(base)
-                end
-                isoform_fallback = seq !== nothing
-            end
-            if seq === nothing
-                df.smiles_source[i] = "uniprot"; df.smiles_status[i] = "no_sequence"
-                continue
-            end
-            df.sequence[i] = seq
-            smi = sequence_to_smiles(seq)
-            df.smiles_source[i] = isoform_fallback ? "uniprot_canonical_isoform" : "uniprot_sequence"
-            if smi === nothing
-                df.smiles_status[i] = "bad_residue"
-            else
-                df.smiles[i] = smi
-                df.smiles_status[i] = isoform_fallback ? "review" : "ok"
-            end
-            continue
-        end
-
-        # 3) small-molecule route
-        hit = get!(pc_cache, name) do
-            sleep(pubchem_delay)
-            pubchem_lookup(name)
-        end
-        df.smiles_source[i] = "pubchem"
-        if hit === nothing
-            df.smiles_status[i] = "not_found"
-        else
-            cid, smi, nmatch, mw = hit
-            df.pubchem_cid[i] = cid
-            df.smiles[i] = smi
-            df.smiles_status[i] = (nmatch == 1 && mw < 1500 && !looks_like_abbreviation(name)) ?
-                                  "ok" : "review"
-        end
-    end
-    return df
-end
-
-
-
-end # module
+end 
